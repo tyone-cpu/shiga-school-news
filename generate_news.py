@@ -1,6 +1,8 @@
 import os
 import json
+import calendar
 import datetime
+import email.utils
 import urllib.parse
 import re
 import feedparser
@@ -41,13 +43,62 @@ def load_rss_feeds():
 
 MAX_ARTICLES_PER_FEED = 5
 MAX_TOTAL_ARTICLES = 8
+MAX_ARTICLE_AGE_DAYS = 3
 EXCLUDE_KEYWORDS = ["大学院", "逮捕", "容疑者", "送検", "事故", "死亡"]
 
 
-def fetch_latest_news():
-    """滋賀県の学校ニュースを取得し、類似重複を排除して選出"""
+def parse_entry_published_at(entry):
+    """RSSエントリの公開日時をUTCのdatetimeとして取得する"""
+    parsed_time = entry.get("published_parsed") or entry.get("updated_parsed")
+    if parsed_time is not None:
+        try:
+            timestamp = calendar.timegm(parsed_time)
+            return datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    published_str = (entry.get("published") or entry.get("updated") or "").strip()
+    if not published_str:
+        return None
+
+    try:
+        dt = email.utils.parsedate_to_datetime(published_str)
+        if dt is not None:
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.astimezone(datetime.timezone.utc)
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        dt = datetime.datetime.fromisoformat(published_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def get_recent_published_at(entry, now_utc, max_age_days=MAX_ARTICLE_AGE_DAYS):
+    """公開日時が max_age_days 日未満の場合のみUTC datetimeを返す（3日以上前や日時不明はNone）"""
+    published_dt = parse_entry_published_at(entry)
+    if published_dt is None:
+        return None
+    cutoff = now_utc - datetime.timedelta(days=max_age_days)
+    if published_dt <= cutoff:
+        return None
+    return published_dt
+
+
+def fetch_latest_news(now_utc=None):
+    """滋賀県の学校ニュースを取得し、3日以上前の記事と類似重複を排除して選出"""
+    if now_utc is None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=datetime.timezone.utc)
+
     feeds = load_rss_feeds()
-    print("📡 滋賀県内の学校ニュースを収集中...")
+    print(f"📡 滋賀県内の学校ニュースを収集中（直近{MAX_ARTICLE_AGE_DAYS}日未満の記事のみ対象）...")
 
     feed_articles_map = {}
     seen_topics = []
@@ -67,7 +118,23 @@ def fetch_latest_news():
         feed_articles_map[feed_info["name"]] = []
         try:
             feed = feedparser.parse(feed_info["url"])
+            recent_entries = []
+            skipped_old_count = 0
+
             for entry in feed.entries:
+                published_dt = get_recent_published_at(entry, now_utc)
+                if published_dt is None:
+                    skipped_old_count += 1
+                    continue
+                recent_entries.append((published_dt, entry))
+
+            # 新しい記事を優先して選出するため公開日時の降順にソート
+            recent_entries.sort(key=lambda item: item[0], reverse=True)
+
+            if skipped_old_count:
+                print(f"  🕒 {feed_info['name']}: {MAX_ARTICLE_AGE_DAYS}日以上前または日時不明の {skipped_old_count} 件を除外")
+
+            for _, entry in recent_entries:
                 title = entry.get("title", "").strip()
                 link = entry.get("link", "").strip()
                 summary = entry.get("summary", "") or entry.get("description", "")
@@ -117,6 +184,10 @@ def fetch_latest_news():
 
 def summarize_with_gemini(articles):
     """Gemini API で具体的な事実に基づいた2行要約を生成"""
+    if not articles:
+        print(f"ℹ️ 直近{MAX_ARTICLE_AGE_DAYS}日未満の対象ニュースがないため、要約をスキップします。")
+        return []
+
     if not GEMINI_API_KEY:
         print("⚠️ GEMINI_API_KEY が設定されていません。個別詳細データで生成します。")
         return generate_mock_summaries(articles)
@@ -290,6 +361,17 @@ def render_html(summaries):
     total_articles = len(summaries)
 
     cards_html = ""
+    if not summaries:
+        cards_html = f"""
+        <div class="bg-white dark:bg-slate-800 rounded-2xl p-6 shadow-sm border border-slate-200/80 dark:border-slate-700/60 text-center">
+            <p class="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                直近{MAX_ARTICLE_AGE_DAYS}日以内の新しい学校ニュースはありませんでした。
+            </p>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                次回の自動更新をお待ちください。
+            </p>
+        </div>
+        """
     for item in summaries:
         points_li = "".join([f"<li class='flex items-start gap-1.5'><span class='text-emerald-500 font-bold shrink-0'>▸</span><span>{p}</span></li>" for p in item.get("points", [])])
         
